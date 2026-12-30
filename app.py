@@ -176,8 +176,9 @@ def predict_text(text):
     return predicted_class, human_probability, ai_probability
 
 
+
 # =========================================================
-# 8A. LIME EXPLAINABLE AI
+# 8A. LIME EXPLAINABLE AI - IMPROVED VERSION
 # =========================================================
 
 @st.cache_resource
@@ -190,9 +191,10 @@ def load_lime_explainer():
 
 
 def predict_text_probabilities(texts):
-    """Return Human and AI probabilities for each LIME text sample."""
+    """Return Human and AI probabilities for LIME samples."""
 
     tokenizer, model = load_text_model()
+
     batch_size = 16
     all_probabilities = []
 
@@ -206,28 +208,37 @@ def predict_text_probabilities(texts):
             padding=True,
             max_length=512
         )
-        inputs = {key: value.to(DEVICE) for key, value in inputs.items()}
+
+        inputs = {
+            key: value.to(DEVICE)
+            for key, value in inputs.items()
+        }
 
         with torch.no_grad():
             outputs = model(**inputs)
             probabilities = torch.softmax(outputs.logits, dim=1)
 
-        all_probabilities.extend(probabilities.cpu().numpy())
+        all_probabilities.extend(
+            probabilities.cpu().numpy()
+        )
 
     return np.asarray(all_probabilities, dtype=np.float64)
 
 
 def explain_text_with_lime(text, predicted_class):
-    """Explain the RoBERTa prediction for this individual text."""
+    """Generate a more detailed local LIME explanation."""
 
     explainer = load_lime_explainer()
+
     explanation = explainer.explain_instance(
         text_instance=text,
         classifier_fn=predict_text_probabilities,
         labels=[predicted_class],
         num_features=10,
-        num_samples=500
+        num_samples=2000,
+        feature_selection="none"
     )
+
     return explanation.as_list(label=predicted_class)
 
 
@@ -235,35 +246,64 @@ def display_lime_explanation(explanation, predicted_class):
     st.divider()
     st.subheader("🔍 Explainable AI - LIME Analysis")
 
-    predicted_label = "AI-Generated" if predicted_class == 1 else "Human-Written"
-    st.write(f"LIME explanation for the predicted class: **{predicted_label}**")
+    predicted_label = (
+        "AI-Generated"
+        if predicted_class == 1
+        else "Human-Written"
+    )
+
     st.write(
-        "Positive contributions support the predicted class; negative "
-        "contributions oppose it."
+        f"LIME explanation for the predicted class: **{predicted_label}**"
+    )
+
+    st.write(
+        "Positive contributions support the predicted class; "
+        "negative contributions oppose it."
     )
 
     if not explanation:
-        st.info("LIME could not identify influential words for this text.")
+        st.info(
+            "LIME could not identify influential words for this text."
+        )
         return
 
+    meaningful_weights = [
+        (word, weight)
+        for word, weight in explanation
+        if abs(weight) >= 0.000001
+    ]
+
+    if not meaningful_weights:
+        st.warning(
+            "LIME generated the explanation, but the word contributions "
+            "are extremely small. The model may be producing similar "
+            "predictions for the perturbed text samples."
+        )
+
     for word, weight in explanation:
+
         if weight > 0:
             st.success(
                 f"**{word}** — Supports {predicted_label} "
-                f"(contribution: {weight:.4f})"
+                f"(contribution: {weight:.6f})"
             )
+
         elif weight < 0:
             st.warning(
                 f"**{word}** — Opposes {predicted_label} "
-                f"(contribution: {weight:.4f})"
+                f"(contribution: {weight:.6f})"
             )
+
         else:
-            st.write(f"**{word}** — Very small contribution ({weight:.4f})")
+            st.write(
+                f"**{word}** — No measurable contribution "
+                f"(contribution: {weight:.6f})"
+            )
 
     st.caption(
-        "LIME is a local approximation of the model's behaviour for this "
-        "input. It does not prove authorship or reveal the model's complete "
-        "internal reasoning."
+        "LIME is a local approximation of the model's behaviour "
+        "for this input. It does not prove authorship or reveal "
+        "the model's complete internal reasoning."
     )
 
 
