@@ -15,6 +15,7 @@ from urllib.parse import urlparse, urljoin
 from bs4 import BeautifulSoup
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from datetime import datetime, timezone
+from lime.lime_text import LimeTextExplainer
 
 
 # =========================================================
@@ -173,6 +174,97 @@ def predict_text(text):
     ai_probability = probabilities[1].item()
 
     return predicted_class, human_probability, ai_probability
+
+
+# =========================================================
+# 8A. LIME EXPLAINABLE AI
+# =========================================================
+
+@st.cache_resource
+def load_lime_explainer():
+    return LimeTextExplainer(
+        class_names=["Human-Written", "AI-Generated"],
+        bow=True,
+        random_state=42
+    )
+
+
+def predict_text_probabilities(texts):
+    """Return Human and AI probabilities for each LIME text sample."""
+
+    tokenizer, model = load_text_model()
+    batch_size = 16
+    all_probabilities = []
+
+    for start in range(0, len(texts), batch_size):
+        batch_texts = texts[start:start + batch_size]
+
+        inputs = tokenizer(
+            batch_texts,
+            return_tensors="pt",
+            truncation=True,
+            padding=True,
+            max_length=512
+        )
+        inputs = {key: value.to(DEVICE) for key, value in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model(**inputs)
+            probabilities = torch.softmax(outputs.logits, dim=1)
+
+        all_probabilities.extend(probabilities.cpu().numpy())
+
+    return np.asarray(all_probabilities, dtype=np.float64)
+
+
+def explain_text_with_lime(text, predicted_class):
+    """Explain the RoBERTa prediction for this individual text."""
+
+    explainer = load_lime_explainer()
+    explanation = explainer.explain_instance(
+        text_instance=text,
+        classifier_fn=predict_text_probabilities,
+        labels=[predicted_class],
+        num_features=10,
+        num_samples=500
+    )
+    return explanation.as_list(label=predicted_class)
+
+
+def display_lime_explanation(explanation, predicted_class):
+    st.divider()
+    st.subheader("🔍 Explainable AI - LIME Analysis")
+
+    predicted_label = "AI-Generated" if predicted_class == 1 else "Human-Written"
+    st.write(f"LIME explanation for the predicted class: **{predicted_label}**")
+    st.write(
+        "Positive contributions support the predicted class; negative "
+        "contributions oppose it."
+    )
+
+    if not explanation:
+        st.info("LIME could not identify influential words for this text.")
+        return
+
+    for word, weight in explanation:
+        if weight > 0:
+            st.success(
+                f"**{word}** — Supports {predicted_label} "
+                f"(contribution: {weight:.4f})"
+            )
+        elif weight < 0:
+            st.warning(
+                f"**{word}** — Opposes {predicted_label} "
+                f"(contribution: {weight:.4f})"
+            )
+        else:
+            st.write(f"**{word}** — Very small contribution ({weight:.4f})")
+
+    st.caption(
+        "LIME is a local approximation of the model's behaviour for this "
+        "input. It does not prove authorship or reveal the model's complete "
+        "internal reasoning."
+    )
 
 
 # =========================================================
@@ -761,27 +853,167 @@ def make_soup(html):
     return soup
 
 
-def display_website_content(url):
-    """Show readable headings, paragraphs and a limited number of images."""
+def clean_visible_text(value):
+    """Normalize visible webpage text, including letter-by-letter spans."""
+    if not value:
+        return ""
 
+    value = str(value)
+    value = value.replace("\u00a0", " ")
+    value = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", value)
+    value = re.sub(r"\s+", " ", value).strip()
+
+    # Do not insert spaces between every inline HTML span during extraction.
+    # The caller uses get_text("", strip=False), preserving real word spaces
+    # while joining decorative one-character spans.
+    value = re.sub(r"\s+([,.;:!?])", r"\1", value)
+    value = re.sub(r"([,.;:!?])(?=[A-Za-z])", r"\1 ", value)
+    return value.strip()
+
+
+def _srcset_candidates(srcset):
+    """Return srcset URLs ordered by declared width/density, largest first."""
+    candidates = []
+    for item in (srcset or "").split(","):
+        parts = item.strip().split()
+        if not parts:
+            continue
+        url = parts[0]
+        descriptor = parts[1] if len(parts) > 1 else "1x"
+        score = 1.0
+        try:
+            if descriptor.endswith("w"):
+                score = float(descriptor[:-1])
+            elif descriptor.endswith("x"):
+                score = float(descriptor[:-1]) * 1000
+        except ValueError:
+            pass
+        candidates.append((score, url))
+    return [url for _, url in sorted(candidates, reverse=True)]
+
+
+def extract_page_image_urls(soup, page_url, limit=16):
+    """Collect ordinary, lazy-loaded, responsive and social-preview images."""
+    found = []
+
+    def add(candidate):
+        if not candidate:
+            return
+        candidate = str(candidate).strip().strip('"\'')
+        if not candidate or candidate.startswith(("data:", "blob:", "javascript:")):
+            return
+        absolute = urljoin(page_url, candidate)
+        parsed = urlparse(absolute)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return
+        # Ignore tracking pixels and duplicate URLs.
+        if absolute not in found:
+            found.append(absolute)
+
+    for meta in soup.find_all("meta"):
+        key = (meta.get("property") or meta.get("name") or "").lower()
+        if key in ("og:image", "og:image:url", "twitter:image", "twitter:image:src"):
+            add(meta.get("content"))
+
+    for image_tag in soup.find_all(["img", "source"]):
+        for attribute in (
+            "src", "data-src", "data-original", "data-lazy-src",
+            "data-original-src", "data-image", "data-url", "data-lazy"
+        ):
+            add(image_tag.get(attribute))
+
+        for candidate in _srcset_candidates(
+            image_tag.get("srcset") or image_tag.get("data-srcset")
+        ):
+            add(candidate)
+
+    # Background images used by hero sections and image cards.
+    for element in soup.find_all(style=True):
+        style = element.get("style", "")
+        for match in re.findall(r"url\((?:['\"])?(.*?)(?:['\"])?\)", style, flags=re.I):
+            add(match)
+
+    return found[:limit]
+
+
+def fetch_public_image(image_url):
+    """Download an image with public-host and redirect checks at every hop."""
+    current_url = image_url
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    }
+
+    for _ in range(5):
+        parsed = urlparse(current_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if not is_public_web_host(parsed.hostname):
+            return None
+
+        response = requests.get(
+            current_url,
+            headers=headers,
+            timeout=(5, 10),
+            allow_redirects=False,
+            stream=True
+        )
+        try:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location")
+                if not location:
+                    return None
+                current_url = urljoin(current_url, location)
+                continue
+
+            if response.status_code != 200:
+                return None
+
+            content_type = response.headers.get("Content-Type", "").lower()
+            if content_type and not content_type.startswith("image/"):
+                return None
+
+            image_bytes = read_limited_response(response, MAX_IMAGE_BYTES)
+            if not image_bytes:
+                return None
+
+            # Basic file-signature check prevents HTML error pages being shown
+            # as images when a server omits or misreports Content-Type.
+            valid_signature = (
+                image_bytes.startswith(b"\xff\xd8\xff")
+                or image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+                or image_bytes.startswith((b"GIF87a", b"GIF89a"))
+                or (image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP")
+                or image_bytes.lstrip().startswith(b"<svg")
+                or b"<svg" in image_bytes[:512].lower()
+            )
+            return image_bytes if valid_signature else None
+        finally:
+            response.close()
+
+    return None
+
+
+def display_website_content(url):
+    """Show cleaned headings/paragraphs and accessible page images."""
     try:
         html, final_url = fetch_public_page(url)
         soup = make_soup(html)
 
-        # Detect JavaScript-rendered pages that return only a small app shell.
-        initial_text = soup.get_text(" ", strip=True)
-
+        # Render JavaScript-heavy pages when their initial HTML has little text.
+        initial_text = clean_visible_text(soup.get_text("", strip=False))
         initial_paragraphs = [
-            tag.get_text(" ", strip=True)
+            clean_visible_text(tag.get_text("", strip=False))
             for tag in soup.find_all(["p", "article", "main"])
-            if len(tag.get_text(" ", strip=True)) >= 45
         ]
+        initial_paragraphs = [item for item in initial_paragraphs if len(item) >= 45]
 
         if len(initial_text) < 250 or not initial_paragraphs:
-            rendered_html, rendered_url, render_error = fetch_rendered_page(
-                final_url
-            )
-
+            rendered_html, rendered_url, render_error = fetch_rendered_page(final_url)
             if rendered_html:
                 html = rendered_html
                 final_url = rendered_url or final_url
@@ -792,18 +1024,18 @@ def display_website_content(url):
                     "Showing the readable text available in the server response."
                 )
 
-        # Remove non-content and common navigation elements.
+        # Capture image metadata before removing non-content elements.
+        image_urls = extract_page_image_urls(soup, final_url)
+
         for element in soup([
             "script", "style", "noscript", "iframe", "form",
             "nav", "footer", "header", "svg"
         ]):
             element.decompose()
 
-        page_title = (
-            soup.title.get_text(" ", strip=True)
-            if soup.title else "Website page"
-        )
-
+        page_title = clean_visible_text(
+            soup.title.get_text("", strip=False) if soup.title else "Website page"
+        ) or "Website page"
         st.markdown(f"### 📄 {page_title}")
 
         if final_url != url:
@@ -811,35 +1043,34 @@ def display_website_content(url):
 
         headings = []
         for tag in soup.find_all(["h1", "h2", "h3"]):
-            value = tag.get_text(" ", strip=True)
+            value = clean_visible_text(tag.get_text("", strip=False))
             if value and value not in headings:
                 headings.append(value)
 
-        # Prefer main/article content to avoid menus and footer text.
+        # Prefer main/article content, but fall back to the full document.
         content_roots = soup.find_all(["main", "article"])
         search_roots = content_roots if content_roots else [soup]
-
         paragraphs = []
 
         for root in search_roots:
             for tag in root.find_all(["p", "h4", "blockquote"]):
-                value = tag.get_text(" ", strip=True)
-
+                value = clean_visible_text(tag.get_text("", strip=False))
                 if len(value) >= 45 and value not in paragraphs:
                     paragraphs.append(value)
 
-        # Some sites put article text in div elements instead of p tags.
+        # Handle text sites whose content is built from nested spans/divs.
         if not paragraphs:
             for root in search_roots:
-                for tag in root.find_all("div"):
-                    value = tag.get_text(" ", strip=True)
-
-                    if (
-                        len(value) >= 100
-                        and value not in paragraphs
-                        and len(paragraphs) < 30
-                    ):
+                for tag in root.find_all(["div", "section"]):
+                    # Skip containers that contain other large text containers;
+                    # this reduces duplicated concatenated paragraphs.
+                    if tag.find(["div", "section"]):
+                        continue
+                    value = clean_visible_text(tag.get_text("", strip=False))
+                    if len(value) >= 70 and value not in paragraphs:
                         paragraphs.append(value)
+                    if len(paragraphs) >= 30:
+                        break
 
         if headings:
             st.markdown("#### Headings")
@@ -848,7 +1079,6 @@ def display_website_content(url):
 
         if paragraphs:
             st.markdown("#### Website text / paragraphs")
-
             for paragraph in paragraphs[:25]:
                 st.write(paragraph)
         else:
@@ -858,92 +1088,30 @@ def display_website_content(url):
                 "or block automated requests."
             )
 
-        # Extract image URLs from common lazy-loading attributes.
-        image_urls = []
-
-        for image_tag in soup.find_all("img"):
-            image_src = (
-                image_tag.get("src")
-                or image_tag.get("data-src")
-                or image_tag.get("data-original")
-                or image_tag.get("data-lazy-src")
+        st.markdown("#### 🖼️ Website images")
+        if not image_urls:
+            st.caption(
+                "No image URLs were found in the page HTML. "
+                "Some websites load images only after browser interaction."
             )
-
-            if not image_src:
-                srcset = image_tag.get("srcset", "")
-
-                if srcset:
-                    image_src = (
-                        srcset.split(",")[-1].strip().split(" ")[0]
-                    )
-
-            if not image_src or image_src.startswith("data:"):
-                continue
-
-            image_url = urljoin(final_url, image_src)
-            image_parsed = urlparse(image_url)
-
-            if (
-                image_parsed.scheme in ("http", "https")
-                and image_parsed.hostname
-                and image_url not in image_urls
-            ):
-                image_urls.append(image_url)
-
-        if image_urls:
-            st.markdown("#### 🖼️ Website images")
+        else:
             shown = 0
-
             for image_url in image_urls[:8]:
-                image_response = None
-
                 try:
-                    image_host = urlparse(image_url).hostname
-
-                    if not image_host or not is_public_web_host(image_host):
-                        continue
-
-                    image_response = requests.get(
-                        image_url,
-                        headers={"User-Agent": "Mozilla/5.0"},
-                        timeout=(5, 8),
-                        allow_redirects=False,
-                        stream=True
-                    )
-
-                    if image_response.status_code != 200:
-                        continue
-
-                    image_type = image_response.headers.get(
-                        "Content-Type", ""
-                    ).lower()
-
-                    if not image_type.startswith("image/"):
-                        continue
-
-                    image_bytes = read_limited_response(
-                        image_response,
-                        MAX_IMAGE_BYTES
-                    )
-
+                    image_bytes = fetch_public_image(image_url)
                     if image_bytes:
-                        st.image(
-                            image_bytes,
-                            use_container_width=True
-                        )
+                        st.image(image_bytes, use_container_width=True)
                         shown += 1
-
                 except Exception:
                     continue
 
-                finally:
-                    if image_response is not None:
-                        image_response.close()
-
             if shown == 0:
                 st.caption(
-                    "No externally accessible images could be displayed."
+                    f"Found {len(image_urls)} image URL(s), but the image servers "
+                    "did not provide publicly accessible image files."
                 )
+            else:
+                st.caption(f"Displayed {shown} accessible image(s).")
 
     except Exception as error:
         st.warning(f"Website content preview unavailable: {error}")
@@ -996,6 +1164,23 @@ with text_tab:
                     human_probability,
                     ai_probability
                 )
+
+                # Generate a local LIME explanation for the RoBERTa result.
+                with st.spinner("Generating LIME explanation..."):
+                    try:
+                        lime_explanation = explain_text_with_lime(
+                            user_text,
+                            predicted_class
+                        )
+                        display_lime_explanation(
+                            lime_explanation,
+                            predicted_class
+                        )
+                    except Exception as lime_error:
+                        st.warning(
+                            "RoBERTa prediction completed, but LIME explanation "
+                            f"could not be generated: {lime_error}"
+                        )
 
                 result = (
                     "AI-Generated"
@@ -1339,7 +1524,11 @@ with info_tab:
     st.write("1. RoBERTa — AI-generated text detection.")
     st.write("2. Deep Neural Network — Website authenticity prediction.")
 
+    st.subheader("Explainable AI")
+    st.write("LIME provides local explanations by identifying words that influence the RoBERTa text classification prediction.")
+
     st.subheader("Additional Technologies")
+    st.write("• LIME — Local text-prediction explanations.")
     st.write("• RDAP — Domain registration information.")
     st.write("• DNS — Domain record analysis.")
     st.write("• Official-domain matching — Configured domain-name check.")
@@ -1350,7 +1539,8 @@ with info_tab:
     st.warning(
         "Website authenticity predictions are probabilistic. "
         "RDAP/WHOIS, DNS and URL features provide signals, "
-        "but cannot guarantee that a website is safe or fraudulent."
+        "but cannot guarantee that a website is safe or fraudulent. "
+        "LIME explanations are local approximations and are not proof of authorship."
     )
 
 
