@@ -1,0 +1,5 @@
+557fae9 | Marripudi Divya Bhanu | bhanumarripudi5273@gmail.com | 2026-12-10 | Update README documentation
+9143b97 | Swargitha | kondapaturiswargitha@gmail.com | 2026-12-10 | Enhance README with detailed project documentation
+99c4a01 | Swargitha | kondapaturiswargitha@gmail.com | 2026-11-07 | Merge remote-tracking branch 'origin/main'
+d02080d | Swargitha | kondapaturiswargitha@gmail.com | 2026-11-07 | Add AI Content Authenticity project
+c14f459 | Shruthi | shruthikaveri.13@gmail.com | 2026-09-21 | Initial project files
